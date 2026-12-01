@@ -245,6 +245,8 @@ public static class LibCd
         _cddaEndLba = _cddaAutoPause ? NextTrack(fs, lba) : fs.LeadoutLba;
         _cddaStart = lba;
         _cddaFeed = lba;
+        Assets.Xa.CddaRouter.Stop();
+        Assets.Xa.DiscAudio.Ensure();
         _cddaPlaying = true;
         EnsureXaThread();
         WakeXa();
@@ -267,6 +269,7 @@ public static class LibCd
     {
         if (!_cddaPlaying) return;
         _cddaPlaying = false;
+        Assets.Xa.CddaRouter.Stop();
         XaAudio.Reset();
     }
 
@@ -657,6 +660,11 @@ public static class LibCd
                 _xaWake.Reset();
                 _xaWake.Wait(8);
             }
+            else if (Runtime.Cd != null && !LibCdStream.Streaming && Assets.Xa.XaRouter.PumpTail())
+            {
+                _xaWake.Reset();
+                _xaWake.Wait(8);
+            }
             else
             {
                 _xaWake.Reset();
@@ -687,11 +695,13 @@ public static class LibCd
         while (_cddaPlaying && _cddaFeed < _cddaEndLba
                && XaAudio.BufferedSamples < CddaBuffer && scanned < 64)
         {
-            byte[] raw;
-            lock (DiscLock)
-            {
-                raw = cd.ReadRawSector(_cddaFeed);
-            }
+            var replaced = Assets.Xa.CddaRouter.Fill(_cddaFeed, _cddaBlock, CddaFrames);
+            byte[] raw = [];
+            if (!replaced)
+                lock (DiscLock)
+                {
+                    raw = cd.ReadRawSector(_cddaFeed);
+                }
 
             _cddaFeed++;
             scanned++;
@@ -700,7 +710,7 @@ public static class LibCd
             {
                 Array.Clear(_cddaBlock);
             }
-            else
+            else if (!replaced)
             {
                 for (var i = 0; i < CddaFrames; i++)
                 {
@@ -720,10 +730,13 @@ public static class LibCd
     private static double _xaCredit;
     private const double XaBurst = 16.0;
 
-    private static void StartXaPacer()
+    private const double SeekMs = 120.0;
+    private static bool _seekPending;
+
+    private static void StartXaPacer(bool seek = false)
     {
         _xaLastMs = _xaClock.Elapsed.TotalMilliseconds;
-        _xaCredit = XaBurst;
+        _xaCredit = seek ? -SeekMs * SectorsPerSecond / 1000.0 : XaBurst;
     }
 
     private static void PumpXa()
@@ -743,7 +756,7 @@ public static class LibCd
         {
             lock (_streamGate)
             {
-                if (!_xaActive || (_mode & 0x40) == 0 || _xaCredit < 1.0 ||
+                if (!_xaActive || _seekPending || (_mode & 0x40) == 0 || _xaCredit < 1.0 ||
                     XaAudio.BufferedSamples >= MinBuffer || scanned >= MaxScan) break;
                 if (!PumpXaSector((_mode & 0x08) != 0)) break;
                 scanned++;
@@ -1025,6 +1038,12 @@ public static class LibCd
         if (c.A0 != 0) _readyOnlyRead = false;
     }
 
+    internal static void ClearStreamCallbacks()
+    {
+        _cbData = 0;
+        _cbReady = 0;
+    }
+
     public static void CdStatus(CpuContext c, IMemory m)
     {
         PumpReady(1);
@@ -1147,6 +1166,7 @@ public static class LibCd
                         for (var i = 0; i < 4; i++) _pos[i] = m.ReadU8(param + (uint)i);
                     }
 
+                _seekPending = true;
                 _readActive = false;
                 _readyOnlyRead = false;
                 lock (_dataIrqQueue)
@@ -1181,7 +1201,8 @@ public static class LibCd
                 _readyOnlyRead = _cbData == 0;
                 _xaActive = true;
                 _xaFirstSector = true;
-                StartXaPacer();
+                StartXaPacer(_seekPending);
+                _seekPending = false;
                 WakeXa();
 
                 _status = (byte)(StatMotor | StatRead);
@@ -1219,6 +1240,12 @@ public static class LibCd
                 _xaFirstSector = true;
                 _readActive = (_mode & 0x40) == 0;
                 _readyOnlyRead = _cbData == 0;
+                lock (_streamGate)
+                {
+                    StartXaPacer(_seekPending);
+                }
+
+                _seekPending = false;
                 LibCdStream.OnReadStream(CurrentLba);
                 EnsureXaThread();
                 break;
@@ -1304,7 +1331,11 @@ public static class LibCd
                 }
 
                 _cddaPlaying = false;
-                XaAudio.Reset();
+                if (com != Pause)
+                {
+                    Assets.Xa.XaRouter.EndTail();
+                    XaAudio.Reset();
+                }
                 LibCdStream.OnStopStream();
                 _readActive = false;
                 _readyOnlyRead = false;

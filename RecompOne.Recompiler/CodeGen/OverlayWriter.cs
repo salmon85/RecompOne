@@ -1,3 +1,4 @@
+using RecompOne.Recompiler.Variants;
 using System.Text;
 using System.Text.RegularExpressions;
 using RecompOne.Recompiler.Analysis;
@@ -13,6 +14,8 @@ namespace RecompOne.Recompiler.CodeGen;
 
 public static class OverlayWriter
 {
+    private static readonly VariantBinder Variants = new();
+
     private record OverlayResult(
         string Name,
         List<MipsFunction> Functions,
@@ -52,6 +55,7 @@ public static class OverlayWriter
         var allFuncs = overlayResults.SelectMany(o => o.Functions).ToList();
         ResolveCollisions(allFuncs);
         ApplyPatches(allFuncs, config.Patches);
+        Variants.Apply(allFuncs, config.Variants);
         SdkPatches.Apply(allFuncs, config.DisableHle);
         WriteAll(config, outDir, className, mainExe, sysCfg, overlayResults, allFuncs);
     }
@@ -272,7 +276,7 @@ public static class OverlayWriter
         foreach (var result in overlayResults)
         {
             Console.WriteLine($"[Recompiler] emiting {result.Name}.cs ({result.Functions.Count} functions)");
-            EmitOverlayFile(result.Name, overlayParts[result.Name], knownFuncs, config.Debug, config.Pgxp,
+            EmitOverlayFile(result.Name, overlayParts[result.Name], knownFuncs, config.Debug,
                 config.AddressComments, config.DisasmComments, result.LbaStart, result.Base, result.Size,
                 result.Instructions, outDir,
                 SymbolRelocator.Plan(result.Functions, config.Relocations, result.Name));
@@ -283,6 +287,7 @@ public static class OverlayWriter
         EntryWriter.Write(mainExe, sysCfg, sysCfg.BootExe, className, mainCall, overlayNames, outDir,
             config.MainOverlay ?? "main");
 
+        Variants.Verify();
         Console.WriteLine("[Recompiler] finished "); //maybe add time it took
     }
 
@@ -324,7 +329,7 @@ public static class OverlayWriter
     private sealed record OverlayPart(string Class, List<MipsFunction> Functions);
 
     private static void EmitOverlayFile(string overlayName, List<OverlayPart> parts,
-        Dictionary<uint, string> knownFuncs, bool debug, bool pgxp, bool addressComments,
+        Dictionary<uint, string> knownFuncs, bool debug, bool addressComments,
         bool disasmComments, int lbaStart, uint ovlBase, uint ovlSize, MipsInstruction[] instrs, string outDir,
         Dictionary<uint, uint> relocations)
     {
@@ -358,7 +363,7 @@ public static class OverlayWriter
                     Labels = labels,
                     BackEdges = backEdges,
                     Debug = debug,
-                    Pgxp = pgxp,
+                    Precise = func.Precise,
                     AddressComments = addressComments,
                     DisasmComments = disasmComments,
                     JumpTablesByJr = func.JumpTables.ToDictionary(j => j.JrVram),
@@ -498,12 +503,15 @@ public static class OverlayWriter
                 switch (patch.Mode.ToLowerInvariant())
                 {
                     case "pre":
-                        if (!func.PreHookTargets.Contains(patch.Target))
-                            func.PreHookTargets.Add(patch.Target);
+                        var hooks = patch.AfterVariant ? func.LatePreHookTargets : func.PreHookTargets;
+                        if (!hooks.Contains(patch.Target)) hooks.Add(patch.Target);
                         break;
                     case "post":
                         if (!func.PostHookTargets.Contains(patch.Target))
                             func.PostHookTargets.Add(patch.Target);
+                        break;
+                    case "precise":
+                        func.Precise = true;
                         break;
                     default:
                         if (func.IsPatch && !string.Equals(func.PatchTarget, patch.Target, StringComparison.Ordinal))

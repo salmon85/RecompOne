@@ -26,6 +26,20 @@ public sealed class XaOptions
     {
         return (XaOptions)MemberwiseClone();
     }
+
+    public void CopyFrom(XaOptions other)
+    {
+        Gain = other.Gain;
+        Loop = other.Loop;
+        LoopStart = other.LoopStart;
+        LoopEnd = other.LoopEnd;
+        Extend = other.Extend;
+        Direct = other.Direct;
+        ExtendMaxMs = other.ExtendMaxMs;
+        OnShorter = other.OnShorter;
+        TailMs = other.TailMs;
+        AllowStr = other.AllowStr;
+    }
 }
 
 public sealed class ReplacementStream : IDisposable
@@ -51,6 +65,7 @@ public sealed class ReplacementStream : IDisposable
     public XaOptions Options => _opt;
     public long FramesProduced => _framesOut;
     public double PositionSeconds => _outRate > 0 ? _framesOut / (double)_outRate : 0;
+    public double DurationSeconds => _dec.SampleRate > 0 ? _dec.TotalFrames / (double)_dec.SampleRate : 0;
 
     public ReplacementStream(string name, IPcmDecoder decoder, XaOptions options)
     {
@@ -196,14 +211,35 @@ public enum TextureMode : byte
     Indexed = 1
 }
 
+public enum TextureFilter : byte
+{
+    Auto = 0,
+    Nearest = 1,
+    Linear = 2
+}
+
+[Flags]
+public enum TextureExpand : byte
+{
+    None = 0,
+    Left = 1,
+    Right = 2,
+    Top = 4,
+    Bottom = 8
+}
+
 public sealed class ReplacementTexture
 {
     public int Width, Height;
     public float ScaleX = 1f, ScaleY = 1f;
+    public float GrowLeft, GrowRight, GrowTop, GrowBottom;
     public byte[] Rgba = [];
     public TextureMode Mode = TextureMode.Rgba;
+    public TextureFilter Filter;
     public uint GpuHandle;
     public bool Failed;
+    
+    public bool Grows => GrowLeft != 0f || GrowRight != 0f || GrowTop != 0f || GrowBottom != 0f;
 }
 
 public sealed class ReplacementClut

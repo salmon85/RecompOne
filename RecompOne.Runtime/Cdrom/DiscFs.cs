@@ -14,8 +14,11 @@ public sealed class DiscFs : IDisposable
         _image = image;
     }
 
+    public static Func<string, string>? MissingDisc { get; set; }
+
     public static DiscFs Open(string path)
     {
+        if (!File.Exists(path) && MissingDisc != null) path = MissingDisc(path);
         return new DiscFs(DiscImage.Open(path));
     }
 
@@ -53,6 +56,11 @@ public sealed class DiscFs : IDisposable
     public byte[] ReadSectorData(int lba, int size)
     {
         return _image.ReadSectorData(lba, size);
+    }
+
+    public void ReadSectorData(int lba, Span<byte> destination)
+    {
+        _image.ReadSectorData(lba, destination);
     }
 
     public byte[] ReadRawSector(int lba)

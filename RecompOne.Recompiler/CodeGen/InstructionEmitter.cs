@@ -4,35 +4,10 @@ using RecompOne.Recompiler.Disasm;
 
 namespace RecompOne.Recompiler.CodeGen;
 
-//Todo: later cleanup
 public static class InstructionEmitter
 {
-    private static string R(int r)
-    {
-        return r == 0
-            ? "0u"
-            : r switch
-            {
-                1 => "c.At",
-                2 => "c.V0", 3 => "c.V1",
-                4 => "c.A0", 5 => "c.A1", 6 => "c.A2", 7 => "c.A3",
-                8 => "c.T0", 9 => "c.T1", 10 => "c.T2", 11 => "c.T3",
-                12 => "c.T4", 13 => "c.T5", 14 => "c.T6", 15 => "c.T7",
-                16 => "c.S0", 17 => "c.S1", 18 => "c.S2", 19 => "c.S3",
-                20 => "c.S4", 21 => "c.S5", 22 => "c.S6", 23 => "c.S7",
-                24 => "c.T8", 25 => "c.T9",
-                26 => "c.K0", 27 => "c.K1",
-                28 => "c.GP", 29 => "c.SP", 30 => "c.FP", 31 => "c.RA",
-                _ => throw new ArgumentOutOfRangeException()
-            };
-    }
-
-    private static string Hook(string call, bool pgxp)
-    {
-        if (!pgxp) return "";
-        return $" if (RecompOne.Runtime.Pgxp.Pgxp.CpuTracking) RecompOne.Runtime.Pgxp.PgxpCpu.{call};";
-    }
-
+    private static string R(int r) => Registers.Local(r);
+    
     private static string Addr(int rs, short imm, bool moved = false, uint reloc = 0)
     {
         if (moved) return $"0x{reloc:X8}u";
@@ -68,22 +43,15 @@ public static class InstructionEmitter
         };
     }
 
-    public static string EmitSingle(MipsInstruction i, Dictionary<uint, uint>? relocations = null, bool pgxp = false)
+    public static string EmitSingle(MipsInstruction i, Dictionary<uint, uint>? relocations = null, bool precise = false)
     {
-        string Hook(string call) => InstructionEmitter.Hook(call, pgxp);
-
-        string Track1(string body, string call, int reg) => pgxp
-            ? $"{{ var _v = {R(reg)}; {body}{Hook(call)} }}"
-            : body;
-
-        string Track2(string body, string call, int rs, int rt)
+        string Operands(string body, int rs, int rt)
         {
-            if (pgxp) return $"{{ var _s = {R(rs)}; var _t = {R(rt)}; {body}{Hook(call)} }}";
             body = body.Replace("_s", R(rs)).Replace("_t", R(rt));
             return body.Contains("var _r") ? $"{{ {body} }}" : body;
         }
 
-        const string projection = "RecompOne.Runtime.Gte";
+        var projection = precise ? "RecompOne.Runtime.Hle.NativeProjection" : "RecompOne.Runtime.Gte";
         uint reloc = 0;
         var moved = relocations != null && relocations.TryGetValue(i.Vram, out reloc);
 
@@ -94,49 +62,49 @@ public static class InstructionEmitter
         var immU = i.ImmU;
         string RS = R(rs), RT = R(rt), RD = R(rd);
 
-        if (op == 0)
+        if (op == 0) //SPECIAL handling
             return (int)fn switch
             {
                 0 => rd == 0 ? "" : sa == 0
-                    ? $"{RD} = {RT};" + Hook($"Move({rd}, {rt}, {RD})")
-                    : Track1($"{RD} = {RT} << {sa};", $"Sll({rd}, {rt}, {sa}, {RD}, _v)", rt),
-                2 => rd == 0 ? "" : Track1($"{RD} = {RT} >> {sa};", $"Srl({rd}, {rt}, {sa}, {RD}, _v)", rt),
-                3 => rd == 0 ? "" : Track1($"{RD} = (uint)((int){RT} >> {sa});", $"Sra({rd}, {rt}, {sa}, {RD}, _v)", rt),
-                4 => rd == 0 ? "" : Track2($"{RD} = _t << (int)(_s & 31u);", $"Sll({rd}, {rt}, (int)(_s & 31u), {RD}, _t)", rs, rt),
-                6 => rd == 0 ? "" : Track2($"{RD} = _t >> (int)(_s & 31u);", $"Srl({rd}, {rt}, (int)(_s & 31u), {RD}, _t)", rs, rt),
-                7 => rd == 0 ? "" : Track2($"{RD} = (uint)((int)_t >> (int)(_s & 31u));", $"Sra({rd}, {rt}, (int)(_s & 31u), {RD}, _t)", rs, rt),
+                    ? $"{RD} = {RT};"
+                    : $"{RD} = {RT} << {sa};",
+                2 => rd == 0 ? "" : $"{RD} = {RT} >> {sa};",
+                3 => rd == 0 ? "" : $"{RD} = (uint)((int){RT} >> {sa});",
+                4 => rd == 0 ? "" : Operands($"{RD} = _t << (int)(_s & 31u);", rs, rt),
+                6 => rd == 0 ? "" : Operands($"{RD} = _t >> (int)(_s & 31u);", rs, rt),
+                7 => rd == 0 ? "" : Operands($"{RD} = (uint)((int)_t >> (int)(_s & 31u));", rs, rt),
                 8 => "",
                 9 => "",
                 12 => "Bios.Syscall(c, m);",
                 13 => "Bios.Break(c, m);",
-                16 => rd == 0 ? "" : $"{RD} = c.HI;" + Hook($"Mfhi({rd}, {RD}, c.HI)"),
-                17 => $"c.HI = {RS};" + Hook($"Mthi({rs}, c.HI, c.HI)"),
-                18 => rd == 0 ? "" : $"{RD} = c.LO;" + Hook($"Mflo({rd}, {RD}, c.LO)"),
-                19 => $"c.LO = {RS};" + Hook($"Mtlo({rs}, c.LO, c.LO)"),
-                24 => Track2($"var _r = (long)(int)_s * (int)_t; c.LO = (uint)_r; c.HI = (uint)(_r >> 32);", $"Mult({rs}, {rt}, c.HI, c.LO, _s, _t, true)", rs, rt),
-                25 => Track2($"var _r = (ulong)_s * _t; c.LO = (uint)_r; c.HI = (uint)(_r >> 32);", $"Mult({rs}, {rt}, c.HI, c.LO, _s, _t, false)", rs, rt),
-                26 => rt == 0
-                    ? "c.LO = 0u; c.HI = 0u;"
-                    : Track2($"if (_t != 0u) {{ if ((int)_s == int.MinValue && (int)_t == -1) {{ c.LO = 0x80000000u; c.HI = 0u; }} else {{ c.LO = (uint)((int)_s / (int)_t); c.HI = (uint)((int)_s % (int)_t); }} }}", $"Div({rs}, {rt}, c.HI, c.LO, _s, _t, true)", rs, rt),
-                27 => rt == 0
-                    ? "c.LO = 0u; c.HI = 0u;"
-                    : Track2($"if (_t != 0u) {{ c.LO = _s / _t; c.HI = _s % _t; }}", $"Div({rs}, {rt}, c.HI, c.LO, _s, _t, false)", rs, rt),
-                32 or 33 => rd == 0 ? "" : rt == 0
-                    ? $"{RD} = {RS};" + Hook($"Move({rd}, {rs}, {RD})")
+                16 => rd == 0 ? "" : $"{RD} = rHI;",
+                17 => $"rHI = {RS};",
+                18 => rd == 0 ? "" : $"{RD} = rLO;",
+                19 => $"rLO = {RS};",
+                24 => Operands($"var _r = (long)(int)_s * (int)_t; rLO = (uint)_r; rHI = (uint)(_r >> 32);", rs, rt), //MULT handling
+                25 => Operands($"var _r = (ulong)_s * _t; rLO = (uint)_r; rHI = (uint)(_r >> 32);", rs, rt), //MULTU handling
+                26 => rt == 0 //DIV handling
+                    ? Operands("rHI = _s; rLO = (int)_s < 0 ? 1u : 0xFFFFFFFFu;", rs, rt)
+                    : Operands($"if (_t != 0u) {{ if ((int)_s == int.MinValue && (int)_t == -1) {{ rLO = 0x80000000u; rHI = 0u; }} else {{ rLO = (uint)((int)_s / (int)_t); rHI = (uint)((int)_s % (int)_t); }} }} else {{ rHI = _s; rLO = (int)_s < 0 ? 1u : 0xFFFFFFFFu; }}", rs, rt),
+                27 => rt == 0 //DIVU handling
+                    ? Operands("rHI = _s; rLO = 0xFFFFFFFFu;", rs, rt)
+                    : Operands($"if (_t != 0u) {{ rLO = _s / _t; rHI = _s % _t; }} else {{ rHI = _s; rLO = 0xFFFFFFFFu; }}", rs, rt),
+                32 or 33 => rd == 0 ? "" : rt == 0 //ADD/ADDU handling
+                    ? $"{RD} = {RS};"
                     : rs == 0
-                        ? $"{RD} = {RT};" + Hook($"Move({rd}, {rt}, {RD})")
-                        : Track2($"{RD} = _s + _t;", $"Add({rd}, {rs}, {rt}, {RD}, _s, _t)", rs, rt),
-                34 or 35 => rd == 0 ? "" : Track2($"{RD} = _s - _t;", $"Sub({rd}, {rs}, {rt}, {RD}, _s, _t)", rs, rt),
-                36 => rd == 0 ? "" : Track2($"{RD} = _s & _t;", $"Bitwise({rd}, {rs}, {rt}, {RD}, _s, _t)", rs, rt),
-                37 => rd == 0 ? "" : rs == 0
-                    ? $"{RD} = {RT};" + Hook($"Move({rd}, {rt}, {RD})")
+                        ? $"{RD} = {RT};"
+                        : Operands($"{RD} = _s + _t;", rs, rt),
+                34 or 35 => rd == 0 ? "" : Operands($"{RD} = _s - _t;", rs, rt), //SUB/SUBU handling
+                36 => rd == 0 ? "" : Operands($"{RD} = _s & _t;", rs, rt), //AND handling
+                37 => rd == 0 ? "" : rs == 0 //OR handling
+                    ? $"{RD} = {RT};"
                     : rt == 0
-                        ? $"{RD} = {RS};" + Hook($"Move({rd}, {rs}, {RD})")
-                        : Track2($"{RD} = _s | _t;", $"Bitwise({rd}, {rs}, {rt}, {RD}, _s, _t)", rs, rt),
-                38 => rd == 0 ? "" : Track2($"{RD} = _s ^ _t;", $"Bitwise({rd}, {rs}, {rt}, {RD}, _s, _t)", rs, rt),
-                39 => rd == 0 ? "" : Track2($"{RD} = ~(_s | _t);", $"Bitwise({rd}, {rs}, {rt}, {RD}, _s, _t)", rs, rt),
-                42 => rd == 0 ? "" : Track2($"{RD} = (int)_s < (int)_t ? 1u : 0u;", $"Slt({rd}, {rs}, {rt}, {RD}, _s, _t)", rs, rt),
-                43 => rd == 0 ? "" : Track2($"{RD} = _s < _t ? 1u : 0u;", $"Sltu({rd}, {rs}, {rt}, {RD}, _s, _t)", rs, rt),
+                        ? $"{RD} = {RS};"
+                        : Operands($"{RD} = _s | _t;", rs, rt),
+                38 => rd == 0 ? "" : Operands($"{RD} = _s ^ _t;", rs, rt), //XOR handling
+                39 => rd == 0 ? "" : Operands($"{RD} = ~(_s | _t);", rs, rt), //NOR handling
+                42 => rd == 0 ? "" : Operands($"{RD} = (int)_s < (int)_t ? 1u : 0u;", rs, rt), //SLT handling
+                43 => rd == 0 ? "" : Operands($"{RD} = _s < _t ? 1u : 0u;", rs, rt), //SLTU handling
                 _ => UnknownInstr(i, $"SPECIAL fn=0x{fn:X2}")
             };
 
@@ -145,7 +113,7 @@ public static class InstructionEmitter
         if (op == 16) //cop0
         {
             var cop0rs = (i.Word >> 21) & 0x1F;
-            if (cop0rs == 0) return rt == 0 ? "" : $"{RT} = {Cop0Read(rd)};" + Hook($"Invalidate({rt})");
+            if (cop0rs == 0) return rt == 0 ? "" : $"{RT} = {Cop0Read(rd)};";
             if (cop0rs == 4) return Cop0Write(rd, RT);
             if (cop0rs == 16 && fn == 16) return "c.SR = (c.SR & ~0xFu) | ((c.SR >> 2) & 0xFu);";
             return $"/* COP0 rs={cop0rs} */";
@@ -191,50 +159,52 @@ public static class InstructionEmitter
 
             return cop2rs switch
             {
-                0 => rt == 0 ? "" : $"{RT} = RecompOne.Runtime.Gte.Read({rd});" + Hook($"Mfc2({rt}, {rd}, {RT})"),
-                2 => rt == 0 ? "" : $"{RT} = RecompOne.Runtime.Gte.ReadControl({rd});" + Hook($"Invalidate({rt})"),
-                4 => $"RecompOne.Runtime.Gte.Write({rd}, {RT});" + Hook($"Mtc2({rd}, {rt}, {RT})"),
-                6 => $"RecompOne.Runtime.Gte.WriteControl({rd}, {RT});",
+                0 => rt == 0 ? "" : $"{RT} = RecompOne.Runtime.Gte.Read({rd});",
+                2 => rt == 0 ? "" : $"{RT} = RecompOne.Runtime.Gte.ReadControl({rd});",
+                4 => $"RecompOne.Runtime.Gte.Write({rd}, {RT});",
+                6 => rd <= 7 ? $"RecompOne.Runtime.Gte.WriteControl({rd}, {RT}, 0x{i.Vram:X8}u);" : $"RecompOne.Runtime.Gte.WriteControl({rd}, {RT});",
                 _ => $"/* COP2 rs={cop2rs} */"
             };
         }
 
         if (op is 2 or 3 or 4 or 5 or 6 or 7)
-            return ""; //thej umps and branches are handled in EmitWithDelaySlot to process with the delayslot
+            return ""; //the jumps and branches are handled in EmitWithDelaySlot to process with the delayslot
 
         return (int)op switch
         {
-            8 or 9 => rt == 0 ? "" :
-                moved ? $"{RT} = 0x{reloc:X8}u;" + Hook($"Const({rt}, {RT})") :
-                rs == 0 ? $"{RT} = 0x{unchecked((uint)(int)imm):X8}u;" + Hook($"Const({rt}, {RT})") :
+            8 or 9 => rt == 0 ? "" : //ADDI/ADDIU handling
+                moved ? $"{RT} = 0x{reloc:X8}u;" :
+                rs == 0 ? $"{RT} = 0x{unchecked((uint)(int)imm):X8}u;" :
                 imm >= 0
-                    ? Track1($"{RT} = {RS} + 0x{(uint)imm:X}u;", $"Addi({rt}, {rs}, {imm}, {RT}, _v)", rs)
-                    : Track1($"{RT} = {RS} - 0x{unchecked((uint)-(int)imm):X}u;", $"Addi({rt}, {rs}, {imm}, {RT}, _v)", rs),
-            10 => rt == 0 ? "" : Track1($"{RT} = (int){RS} < {(int)imm} ? 1u : 0u;", $"Slti({rt}, {rs}, {imm}, {RT}, _v)", rs),
-            11 => rt == 0 ? "" : Track1($"{RT} = {RS} < 0x{(uint)(int)imm:X8}u ? 1u : 0u;", $"Sltiu({rt}, {rs}, 0x{immU:X4}, {RT}, _v)", rs),
-            12 => rt == 0 ? "" : Track1($"{RT} = {RS} & 0x{immU:X4}u;", $"Andi({rt}, {rs}, 0x{immU:X4}, {RT}, _v)", rs),
-            13 => rt == 0 ? "" :
-                moved ? $"{RT} = 0x{reloc:X8}u;" + Hook($"Const({rt}, {RT})") :
-                immU == 0 ? $"{RT} = {RS};" + Hook($"Move({rt}, {rs}, {RT})") :
-                Track1($"{RT} = {RS} | 0x{immU:X4}u;", $"Ori({rt}, {rs}, 0x{immU:X4}, {RT}, _v)", rs),
-            14 => rt == 0 ? "" : Track1($"{RT} = {RS} ^ 0x{immU:X4}u;", $"Ori({rt}, {rs}, 0x{immU:X4}, {RT}, _v)", rs),
-            15 => rt == 0 ? "" : $"{RT} = 0x{(uint)immU << 16:X8}u;" + Hook($"Lui({rt}, {RT})"),
-            32 => rt == 0 ? "" : $"{RT} = (uint)(sbyte)mem.ReadU8({Addr(rs, imm, moved, reloc)});" + Hook($"Invalidate({rt})"),
-            33 => rt == 0 ? "" : $"{RT} = (uint)(short)mem.ReadU16({Addr(rs, imm, moved, reloc)});" + Hook($"Lh({rt}, {Addr(rs, imm, moved, reloc)}, {RT})"),
-            34 => rt == 0 ? "" : $"{RT} = mem.ReadWordLeft({RT}, {Addr(rs, imm, moved, reloc)});" + Hook($"Invalidate({rt})"),
-            35 => rt == 0 ? "" : $"{RT} = mem.ReadU32({Addr(rs, imm, moved, reloc)});" + Hook($"Lw({rt}, {Addr(rs, imm, moved, reloc)}, {RT})"),
-            36 => rt == 0 ? "" : $"{RT} = mem.ReadU8({Addr(rs, imm, moved, reloc)});" + Hook($"Invalidate({rt})"),
-            37 => rt == 0 ? "" : $"{RT} = mem.ReadU16({Addr(rs, imm, moved, reloc)});" + Hook($"Lh({rt}, {Addr(rs, imm, moved, reloc)}, {RT})"),
-            38 => rt == 0 ? "" : $"{RT} = mem.ReadWordRight({RT}, {Addr(rs, imm, moved, reloc)});" + Hook($"Invalidate({rt})"),
-            40 => $"mem.WriteU8({Addr(rs, imm, moved, reloc)}, (byte){RT});" + Hook($"InvalidateMem({Addr(rs, imm, moved, reloc)}, {RT})"),
-            41 => $"mem.WriteU16({Addr(rs, imm, moved, reloc)}, (ushort){RT});" + Hook($"Sh({rt}, {Addr(rs, imm, moved, reloc)}, {RT})"),
-            42 => $"mem.WriteWordLeft({Addr(rs, imm, moved, reloc)}, {RT});" + Hook($"InvalidateMem({Addr(rs, imm, moved, reloc)}, {RT})"),
-            43 => $"mem.WriteU32({Addr(rs, imm, moved, reloc)}, {RT});" + Hook($"Sw({rt}, {Addr(rs, imm, moved, reloc)}, {RT})"),
-            46 => $"mem.WriteWordRight({Addr(rs, imm, moved, reloc)}, {RT});" + Hook($"InvalidateMem({Addr(rs, imm, moved, reloc)}, {RT})"),
-            50 =>
-                $"{{ var _lw = mem.ReadU32({Addr(rs, imm, moved, reloc)}); RecompOne.Runtime.Gte.Write({rt}, _lw); {(pgxp ? $"RecompOne.Runtime.Pgxp.PgxpCpu.Lwc2({rt}, {Addr(rs, imm, moved, reloc)}, _lw);" : "")} }}",
-            58 =>
-                $"{{ var _sw = RecompOne.Runtime.Gte.Read({rt}); mem.WriteU32({Addr(rs, imm, moved, reloc)}, _sw); {(pgxp ? $"RecompOne.Runtime.Pgxp.PgxpCpu.Swc2({rt}, {Addr(rs, imm, moved, reloc)}, _sw);" : "")} }}",
+                    ? $"{RT} = {RS} + 0x{(uint)imm:X}u;"
+                    : $"{RT} = {RS} - 0x{unchecked((uint)-(int)imm):X}u;",
+            10 => rt == 0 ? "" : $"{RT} = (int){RS} < {(int)imm} ? 1u : 0u;", //SLTI handling
+            11 => rt == 0 ? "" : $"{RT} = {RS} < 0x{(uint)(int)imm:X8}u ? 1u : 0u;", //SLTIU handling
+            12 => rt == 0 ? "" : $"{RT} = {RS} & 0x{immU:X4}u;", //ANDI handling
+            13 => rt == 0 ? "" : //ORI handling
+                moved ? $"{RT} = 0x{reloc:X8}u;" :
+                immU == 0 ? $"{RT} = {RS};" :
+                $"{RT} = {RS} | 0x{immU:X4}u;",
+            14 => rt == 0 ? "" : $"{RT} = {RS} ^ 0x{immU:X4}u;", //XORI handling
+            15 => rt == 0 ? "" : $"{RT} = 0x{(uint)immU << 16:X8}u;", //LUI handling
+            32 => rt == 0 ? "" : $"{RT} = (uint)(sbyte)mem.ReadU8({Addr(rs, imm, moved, reloc)});", //LB handling
+            33 => rt == 0 ? "" : $"{RT} = (uint)(short)mem.ReadU16({Addr(rs, imm, moved, reloc)});", //LH handling
+            34 => rt == 0 ? "" : $"{RT} = mem.ReadWordLeft({RT}, {Addr(rs, imm, moved, reloc)});", //LWL handling
+            35 => rt == 0 ? "" : $"{RT} = mem.ReadU32({Addr(rs, imm, moved, reloc)});", //LW handling
+            36 => rt == 0 ? "" : $"{RT} = mem.ReadU8({Addr(rs, imm, moved, reloc)});", //LBU handling
+            37 => rt == 0 ? "" : $"{RT} = mem.ReadU16({Addr(rs, imm, moved, reloc)});", //LHU handling
+            38 => rt == 0 ? "" : $"{RT} = mem.ReadWordRight({RT}, {Addr(rs, imm, moved, reloc)});", //LWR handling
+            40 => $"mem.WriteU8({Addr(rs, imm, moved, reloc)}, (byte){RT});", //SB handling
+            41 => $"mem.WriteU16({Addr(rs, imm, moved, reloc)}, (ushort){RT});", //SH handling
+            42 => $"mem.WriteWordLeft({Addr(rs, imm, moved, reloc)}, {RT});", //SWL handling
+            43 => $"mem.WriteU32({Addr(rs, imm, moved, reloc)}, {RT});", //SW handling
+            46 => $"mem.WriteWordRight({Addr(rs, imm, moved, reloc)}, {RT});", //SWR handling
+            50 => //LWC2 handling
+                $"{{ var _lw = mem.ReadU32({Addr(rs, imm, moved, reloc)}); RecompOne.Runtime.Gte.Write({rt}, _lw); }}",
+            58 when precise && rt is >= 12 and <= 14 => //SWC2 (precise) handling
+                $"{{ var _sw = RecompOne.Runtime.Gte.Read({rt}); var _ad = {Addr(rs, imm, moved, reloc)}; mem.WriteU32(_ad, _sw); RecompOne.Runtime.Hle.NativeProjection.Store({rt}, _ad, _sw); }}",
+            58 => //SWC2 handling
+                $"{{ var _sw = RecompOne.Runtime.Gte.Read({rt}); mem.WriteU32({Addr(rs, imm, moved, reloc)}, _sw); }}",
             _ => UnknownInstr(i, $"op=0x{op:X2}")
         };
     }
@@ -244,8 +214,7 @@ public static class InstructionEmitter
         Console.WriteLine($"[Unknown] {desc} word=0x{i.Word:X8} @ 0x{i.Vram:X8}");
         return $"/* UNKOWN OP {desc} word=0x{i.Word:X8} @ 0x{i.Vram:X8} */";
     }
-
-    //it control instructions that emmit their own delay slot, so the it shouldnt write it a second time again, its just a filter to not produce wrongfully
+    
     public static bool SkipDelaySlot(MipsInstruction ctrl)
     {
         var op = ctrl.Word >> 26;
@@ -257,240 +226,227 @@ public static class InstructionEmitter
         return false;
     }
 
-    public static void EmitWithDelaySlot(StringBuilder sb, MipsInstruction ctrl, MipsInstruction? ds,
+    public static string WrapSystemCall(MipsInstruction i, string line, string before, string after)
+    {
+        if (!ControlFlow.IsSystemCall(i)) return line;
+        return string.Join(" ", new[] { before, line, after }.Where(s => s.Length > 0));
+    }
+    
+    public static void EmitWithDelaySlot(StringBuilder sb, int k, MipsInstruction ctrl, MipsInstruction? ds,
         FunctionContext ctx, string indent)
     {
-        var op = ctrl.Word >> 26;
-        var fn = ctrl.Word & 0x3F;
+        var control = ControlFlow.Classify(ctrl, ctx);
+        var flow = ctx.Flow;
         int rs = ctrl.Rs, rt = ctrl.Rt, rd = ctrl.Rd;
         var pc = ctrl.Vram;
-        string RS = R(rs), RT = R(rt);
+        var RS = R(rs);
         var ind2 = indent + "    ";
-
-        void Ds()
+        
+        string? dsLine = null;
+        string DsLine()
+        {
+            return dsLine ??= ds == null
+                ? ""
+                : WrapSystemCall(ds, EmitSingle(ds, ctx.Relocations, ctx.Precise), flow.BeforeSlot(k), flow.AfterSlot(k));
+        }
+        
+        bool SlotNonEmpty()
+        {
+            return !string.IsNullOrEmpty(DsLine());
+        }
+        
+        void Emit(string ind, string code)
+        {
+            sb.AppendLine(ctx.Trail(ctrl, $"{ind}{code}"));
+        }
+        
+        void Sync(string ind, string code)
+        {
+            if (code.Length > 0) sb.AppendLine($"{ind}{code}");
+        }
+        
+        void Ds(string ind)
         {
             if (ds == null) return;
-            //fixes delay slot as branch target bug
-            var line = EmitSingle(ds, ctx.Relocations, ctx.Pgxp);
-            if (!string.IsNullOrEmpty(line)) sb.AppendLine(ctx.Trail(ds, $"{indent}{line}"));
+            var line = DsLine();
+            if (!string.IsNullOrEmpty(line)) sb.AppendLine(ctx.Trail(ds, $"{ind}{line}"));
         }
-
-        void DsInline()
+        
+        void Invoke(string ind, string call)
         {
-            if (ds == null) return;
-            var line = EmitSingle(ds, ctx.Relocations, ctx.Pgxp);
-            if (!string.IsNullOrEmpty(line)) sb.AppendLine(ctx.Trail(ds, $"{ind2}{line}"));
+            Sync(ind, flow.BeforeCall(k)); //write from context to local flag
+            Emit(ind, call);
+            Sync(ind, flow.AfterCall(k)); //the oposite of the one above lol
         }
-
+        
         void CallOrDispatch(uint addr, string ind)
         {
-            if (ctx.KnownFunctions.TryGetValue(addr, out var name))
-                sb.AppendLine(ctx.Trail(ctrl, $"{ind}{name}(c, m);"));
-            else
-                sb.AppendLine(ctx.Trail(ctrl, $"{ind}Dispatcher.Call(c, m, 0x{addr:X8}u);"));
+            Invoke(ind, ctx.KnownFunctions.TryGetValue(addr, out var name)
+                ? $"{name}(c, m);"
+                : $"Dispatcher.Call(c, m, 0x{addr:X8}u);");
         }
-
-        bool InFunc(uint target)
+        
+        void Leave(string ind)
         {
-            return target >= ctx.FuncStart && target < ctx.FuncEnd;
+            Sync(ind, flow.BeforeLeave(k));
+            Emit(ind, "return;");
         }
-
-        void Conditional(string cond, uint target)
+        
+        void Transfer(string ind)
         {
-            sb.AppendLine(ctx.Trail(ctrl, $"{indent}if ({cond}) {{"));
-            DsInline();
-            if (InFunc(target))
+            if (control.InFunction)
             {
-                sb.AppendLine(ctx.Trail(ctrl, $"{ind2}goto L{target:X8};"));
-            }
-            else
-            {
-                CallOrDispatch(target, ind2);
-                sb.AppendLine(ctx.Trail(ctrl, $"{ind2}return;"));
-            }
-
-            sb.AppendLine(ctx.Trail(ctrl, $"{indent}}}"));
-        }
-
-        if (op is 4 or 5 or 6 or 7)
-        {
-            var target = ctrl.BranchTarget;
-            if (op == 4 && rs == rt)
-            {
-                Ds();
-                if (InFunc(target))
-                {
-                    sb.AppendLine(ctx.Trail(ctrl, $"{indent}goto L{target:X8};"));
-                }
-                else
-                {
-                    CallOrDispatch(target, indent);
-                    sb.AppendLine(ctx.Trail(ctrl, $"{indent}return;"));
-                }
-
+                Emit(ind, $"goto L{control.Target:X8};");
                 return;
             }
-
-            if (op == 5 && rs == rt) return;
-            var cond = op switch
+            
+            CallOrDispatch(control.Target, ind);
+            Emit(ind, "return;");
+        }
+        
+        string Condition()
+        {
+            var op = ctrl.Word >> 26;
+            if (op == 18) return rt == 1 ? "RecompOne.Runtime.Gte.GetCondition()" : "!RecompOne.Runtime.Gte.GetCondition()";
+            if (op == 1)
+                return (uint)rt switch
+                {
+                    0x00 or 0x10 => $"(int){RS} < 0",
+                    0x01 or 0x11 => $"(int){RS} >= 0",
+                    _ => "false"
+                };
+            return op switch
             {
-                4 => $"{RS} == {RT}",
-                5 => $"{RS} != {RT}",
+                4 => $"{RS} == {R(rt)}",
+                5 => $"{RS} != {R(rt)}",
                 6 => $"(int){RS} <= 0",
                 _ => $"(int){RS} > 0"
             };
-            Conditional(cond, target);
-            return;
-        }
-
-        if (op == 1)
-        {
-            var rtField = (uint)rt;
-            var target = ctrl.BranchTarget;
-            var link = rtField is 0x10 or 0x11;
-            var cond = rtField switch
-            {
-                0x00 or 0x10 => $"(int){RS} < 0",
-                0x01 or 0x11 => $"(int){RS} >= 0",
-                _ => "false"
-            };
-            if (link)
-            {
-                Ds();
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}c.RA = 0x{pc + 8:X8}u;" + Hook("Const(31, c.RA)", ctx.Pgxp)));
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}if ({cond}) {{"));
-                if (InFunc(target)) sb.AppendLine(ctx.Trail(ctrl, $"{ind2}goto L{target:X8};"));
-                else CallOrDispatch(target, ind2);
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}}}"));
-            }
-            else
-            {
-                Conditional(cond, target);
-            }
-
-            return;
-        }
-
-        if (op == 3)
-        {
-            var target = ctrl.JumpTarget;
-            Ds();
-            sb.AppendLine(ctx.Trail(ctrl, $"{indent}c.RA = 0x{pc + 8:X8}u;" + Hook("Const(31, c.RA)", ctx.Pgxp)));
-            CallOrDispatch(target, indent);
-            return;
-        }
-
-        if (op == 2)
-        {
-            var target = ctrl.JumpTarget;
-            Ds();
-            if (InFunc(target))
-            {
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}goto L{target:X8};"));
-            }
-            else
-            {
-                CallOrDispatch(target, indent);
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}return;"));
-            }
-
-            return;
         }
         
-        if (op == 0 && fn == 8)
+        string Captured() //get used
         {
-            Ds();
-            if (rs == 31 || ctx.RaReturnJrs.Contains(pc))
+            var capture = rs != 0 && SlotNonEmpty();
+            if (!capture) return RS;
+            var name = $"_t{pc:X8}";
+            Emit(indent, "{");
+            Emit(indent, $"var {name} = {RS};");
+            return name;
+        }
+        
+        void Close(string tgt)
+        {
+            if (tgt != RS) Emit(indent, "}");
+        }
+        
+        switch (control.Kind)
+        {
+            case ControlKind.Never:
+            case ControlKind.None:
+                return;
+            
+            case ControlKind.Always:
+            case ControlKind.Jump:
+                Ds(indent);
+                Transfer(indent);
+                return;
+            
+            case ControlKind.Branch:
+                Emit(indent, $"if ({Condition()}) {{");
+                Ds(ind2);
+                Transfer(ind2);
+                Emit(indent, "}");
+                return;
+            
+            case ControlKind.LinkBranch:
             {
-                if (ctx.LinkReturns.Count == 0)
+                var capture = SlotNonEmpty();
+                var condName = $"_c{pc:X8}";
+                if (capture)
                 {
-                    sb.AppendLine(ctx.Trail(ctrl, $"{indent}return;"));
+                    Emit(indent, "{");
+                    Emit(indent, $"var {condName} = {Condition()};");
                 }
-                else
+                
+                Emit(indent, $"{R(31)} = 0x{pc + 8:X8}u;");
+                Ds(indent);
+                Emit(indent, $"if ({(capture ? condName : Condition())}) {{");
+                if (control.InFunction) Emit(ind2, $"goto L{control.Target:X8};");
+                else CallOrDispatch(control.Target, ind2);
+                Emit(indent, "}");
+                if (capture) Emit(indent, "}");
+                return;
+            }
+            
+            case ControlKind.Call:
+                Emit(indent, $"{R(31)} = 0x{pc + 8:X8}u;");
+                Ds(indent);
+                CallOrDispatch(control.Target, indent);
+                return;
+            
+            case ControlKind.Return:
+                Ds(indent);
+                Leave(indent);
+                return;
+            
+            case ControlKind.ReturnSwitch:
+            {
+                var tgt = Captured();
+                Ds(indent);
+                Emit(indent, $"switch ({tgt})");
+                Emit(indent, "{");
+                foreach (var entry in ctx.LinkReturns.OrderBy(a => a))
+                    Emit(indent, $"    case 0x{entry:X8}u: goto L{entry:X8};");
+                Emit(indent, "    default:");
+                Leave(indent + "        ");
+                Emit(indent, "}");
+                Close(tgt);
+                return;
+            }
+            
+            case ControlKind.Table:
+            {
+                var tgt = Captured();
+                Ds(indent);
+                Emit(indent, $"switch ({tgt})");
+                Emit(indent, "{");
+                foreach (var entry in ctx.JumpTablesByJr[pc].Entries.Distinct())
+                    Emit(indent, $"    case 0x{entry:X8}u: goto L{entry:X8};");
+                Emit(indent, "    default:");
+                Invoke(indent + "        ", $"Dispatcher.Call(c, m, {tgt});");
+                Emit(indent + "        ", "return;");
+                Emit(indent, "}");
+                Close(tgt);
+                return;
+            }
+            
+            case ControlKind.IndirectJump:
+            {
+                var tgt = Captured();
+                Ds(indent);
+                Invoke(indent, $"Dispatcher.Call(c, m, {tgt});");
+                Emit(indent, "return;");
+                Close(tgt);
+                return;
+            }
+            
+            case ControlKind.IndirectCall:
+            {
+                var capture = rs != 0 && (SlotNonEmpty() || (rd != 0 && rd == rs));
+                var tgt = RS;
+                if (capture)
                 {
-                    sb.AppendLine(ctx.Trail(ctrl, $"{indent}switch (c.RA)"));
-                    sb.AppendLine(ctx.Trail(ctrl, $"{indent}{{"));
-                    foreach (var entry in ctx.LinkReturns.OrderBy(a => a)) 
-                        sb.AppendLine(ctx.Trail(ctrl, $"{indent}    case 0x{entry:X8}u: goto L{entry:X8};"));
-                    sb.AppendLine(ctx.Trail(ctrl, $"{indent}    default: return;"));
-                    sb.AppendLine(ctx.Trail(ctrl, $"{indent}}}"));
+                    tgt = $"_t{pc:X8}";
+                    Emit(indent, "{");
+                    Emit(indent, $"var {tgt} = {RS};");
                 }
+                
+                if (rd != 0) Emit(indent, $"{R(rd)} = 0x{pc + 8:X8}u;");
+                Ds(indent);
+                Invoke(indent, $"Dispatcher.Call(c, m, {tgt});");
+                if (capture) Emit(indent, "}");
+                return;
             }
-            else if (ctx.JumpTablesByJr.TryGetValue(pc, out var jtbl))
-            {
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}switch ({RS})"));
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}{{"));
-                foreach (var entry in jtbl.Entries.Distinct())
-                    sb.AppendLine(ctx.Trail(ctrl, $"{indent}    case 0x{entry:X8}u: goto L{entry:X8};"));
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}    default: Dispatcher.Call(c, m, {RS}); return;"));
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}}}"));
-            }
-            else
-            {
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}Dispatcher.Call(c, m, {RS});"));
-                sb.AppendLine(ctx.Trail(ctrl, $"{indent}return;"));
-            }
-
-            return;
         }
-
-        if (op == 0 && fn == 9)
-        {
-            Ds();
-            if (rd != 0) sb.AppendLine(ctx.Trail(ctrl, $"{indent}{R(rd)} = 0x{pc + 8:X8}u;"));
-            sb.AppendLine(ctx.Trail(ctrl, $"{indent}Dispatcher.Call(c, m, {RS});"));
-            return;
-        }
-
-        if (op == 18 && ((ctrl.Word >> 21) & 0x1F) == 8)
-        {
-            var target = ctrl.BranchTarget;
-            var cond = rt == 1 ? "RecompOne.Runtime.Gte.GetCondition()" : "!RecompOne.Runtime.Gte.GetCondition()";
-            Conditional(cond, target);
-            return;
-        }
-    }
-}
-
-public sealed class FunctionContext
-{
-    public bool Pgxp;
-    public uint FuncStart;
-    public uint FuncEnd;
-    public Dictionary<uint, string> KnownFunctions = [];
-    public HashSet<uint> Labels = [];
-    public HashSet<uint> BackEdges = []; //fpr irq
-    public bool Debug;
-    public bool AddressComments;
-    public bool DisasmComments;
-    public Dictionary<uint, JumpTable> JumpTablesByJr = [];
-    public HashSet<uint> RaReturnJrs = [];
-    public HashSet<uint> LinkReturns = [];
-    public MipsInstruction[] AllInstructions = [];
-    public Dictionary<uint, uint> Relocations = [];
-
-    private const int CommentColumn = 64;
-
-    public string Trail(MipsInstruction i, string line)
-    {
-        if (!AddressComments && !DisasmComments) return line;
-        var body = DisasmComments ? $"/* 0x{i.Vram:X8}  {i.Disassemble()} */" : $"/* 0x{i.Vram:X8} */";
-        return (line.Length < CommentColumn ? line.PadRight(CommentColumn) : line + "  ") + body;
-    }
-
-    public uint SkipNopPadding(uint addr) //faltru can end up in padding
-    {
-        if (AllInstructions.Length == 0) return addr;
-        var baseAddr = AllInstructions[0].Vram;
-        if (addr < baseAddr) return addr;
-
-        var i = (int)((addr - baseAddr) / 4);
-        while (i >= 0 && i < AllInstructions.Length && AllInstructions[i].IsNop)
-        {
-            addr += 4;
-            i++;
-        }
-
-        return addr;
     }
 }

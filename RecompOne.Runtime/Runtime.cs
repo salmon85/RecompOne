@@ -18,11 +18,11 @@ public static class Runtime
 {
     public static CpuContext? Cpu { get; private set; }
     public static IMemory? Mem { get; private set; }
-    public static Gpu? Gpu;
-    public static Spu? Spu;
-    public static Mdec? Mdec;
-    public static Hardware.Timers? Timers;
-    public static Cdrom.CdController? Cd;
+    public static Gpu? Gpu { get; set; }
+    public static Spu? Spu { get; set; }
+    public static Mdec? Mdec { get; set; }
+    public static Hardware.Timers? Timers { get; set; }
+    public static Cdrom.CdController? Cd { get; set; }
 
     public static RunMode Mode { get; private set; } = RunMode.Retail;
 
@@ -30,6 +30,7 @@ public static class Runtime
     {
         Mode = mode;
         //devkit vs retail, devkits reads from sim and has more ram
+        //todo: remove devkit mode
     }
 
     public static uint RamSize { get; internal set; } = MemoryMap.RetailRamSize;
@@ -42,7 +43,7 @@ public static class Runtime
     /// </summary>
     public static void SetRefreshRate(double? hertz) => Host.FrameClock.SetRefreshRate(hertz);
 
-    public static Func<string, string?>? DiscValidator;
+    public static Func<string, string?>? DiscValidator { get; set; }
 
     public static string? ValidateDisc(string path)
     {
@@ -56,8 +57,8 @@ public static class Runtime
         }
     }
 
-    public static Hardware.MemoryCard CardA = new("carda.sav") { Enabled = true };
-    public static Hardware.MemoryCard CardB = new("cardb.sav") { Enabled = true };
+    public static Hardware.MemoryCard CardA { get; set; } = new("carda.sav") { Enabled = true };
+    public static Hardware.MemoryCard CardB { get; set; } = new("cardb.sav") { Enabled = true };
 
     private static void LoadMemoryCards()
     {
@@ -69,6 +70,8 @@ public static class Runtime
     public static readonly RamLogger RamLog = new();
     public static readonly Dispatch.OverlayEventLog OverlayLog = new();
 
+    public static IUserInterface? UserInterface { get; set; }
+
     private static bool _hostReady;
 
     public static void Initialize(string title)
@@ -79,6 +82,7 @@ public static class Runtime
             Diagnostics.ConsoleMirror.Install();
             Host.GpuJobs.Run(() => HostWindow.Initialize(title));
             Audio.Initialize();
+            Shaders.ShaderManager.Load();
         }
 
         LoadMemoryCards();
@@ -90,7 +94,6 @@ public static class Runtime
     {
         HostWindow.WaitForValidDisc();
     }
-
     public static string Title
     {
         get => HostWindow.Title;
@@ -119,23 +122,7 @@ public static class Runtime
 
     public static void ShowNotice(string message)
     {
-        Host.Window.NoticePopup.Show(message);
-    }
-
-    public static void SetStartupNotice(string message, string title = "common.notice",
-        string ackKey = "StartupNoticeAck")
-    {
-        Host.Window.StartupNoticePopup.Set(message, title, ackKey);
-    }
-
-    public static void AddLanguages(string json)
-    {
-        Host.Window.Localization.Merge(json);
-    }
-
-    public static bool AddLanguages(System.Reflection.Assembly assembly, string resourceName)
-    {
-        return Host.Window.Localization.MergeEmbedded(assembly, resourceName);
+        UserInterface?.ShowNotice(message);
     }
 
     public static void SetContext(CpuContext c, IMemory m)
@@ -184,7 +171,6 @@ public static class Runtime
     
     public static void Run(Action boot)
     {
-        Pgxp.PgxpGpu.Init();
         Host.GpuJobs.Claim();
         
         var thread = new Thread(() => RunGame(boot))
@@ -195,8 +181,7 @@ public static class Runtime
         
         thread.Start();
         
-        while (!_gameDone || HostWindow.Ready && (Host.Window.CrashPopup.IsPending ||
-                                                   Host.Window.PopupManager.Get<Host.Window.CrashPopup>()?.IsOpen == true))
+        while (!_gameDone || HostWindow.Ready && UserInterface?.BlocksExit == true)
             PresentLoop();
     }
     
@@ -216,7 +201,7 @@ public static class Runtime
             catch (Exception e)
             {
                 Console.Error.WriteLine($"[Runtime] runtime has crashed: {e}");
-                Host.GpuJobs.Run(() => Host.Window.CrashPopup.Report(e));
+                Host.GpuJobs.Run(() => UserInterface?.ReportCrash(e));
                 break;
             }
         
@@ -249,7 +234,7 @@ public static class Runtime
         
         var interp = Interp.Interp.Backend;
         
-        if (interp == null || !interp.Acquire())
+        if (interp == null || !interp.Present(out var fresh))
         {
             IdleRedraw();
             Thread.Sleep(1);
@@ -257,34 +242,20 @@ public static class Runtime
         }
         
         _idleMark = 0.0;
-        HostWindow.AdvanceFrame();
-        
-        var frames = interp.BeginPresent();
+        if (fresh) HostWindow.AdvanceFrame();
         var pace = interp.PaceMs;
-        
-        for (var i = 0; i < frames; i++)
-        {
-            if (!interp.Affordable(i))
-            {
-                interp.ComposeEndpoint();
-                HostWindow.Compose(Gpu);
-                Host.GpuJobs.Drain();
-                break;
-            }
-            
-            interp.Compose(i);
-            Pace(pace);
-            HostWindow.Compose(Gpu);
-            Host.GpuJobs.Drain();
-        }
-        
-        if (frames == 0)
-        {
-            interp.Compose(0);
-        }
-        
+        Pace(pace > 0.0 && _swapMs < pace * 0.5 ? pace : 0.0);
+        var swap = _presentWatch.Elapsed.TotalMilliseconds;
+        HostWindow.Compose(Gpu);
+        Host.GpuJobs.Drain();
+        swap = _presentWatch.Elapsed.TotalMilliseconds - swap;
+        _swapMs = _swapMs > 0.0 ? _swapMs * 0.9 + swap * 0.1 : swap;
         interp.EndPresent();
     }
+    
+    private static double _swapMs;
+    
+    public static bool SwapBlocks => _swapMs > 0.0 && Interp.Interp.Backend is { PaceMs: > 0.0 } b && _swapMs >= b.PaceMs * 0.5;
     
     //the display frames only read as smooth if they land evenly in time, so the schedule is held against the clock instead of leaving it to the swap
     private static void Pace(double intervalMs)
@@ -318,6 +289,9 @@ public static class Runtime
         Interp.Interp.Backend?.Publish();
         
         Audio.Attach(Spu);
+        Hle.NativeGeometry.EndFrame();
+        Hle.PrimIdentity.EndFrame();
+        Gte.CloseFrame();
         FrameClock.MarkFrame();
         Sdk.LibCd.Tick();
         if (Cpu != null && Mem != null) Sdk.LibMcrd.Tick(Cpu, Mem);

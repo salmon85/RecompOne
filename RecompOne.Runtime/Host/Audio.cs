@@ -1,10 +1,11 @@
 using Silk.NET.OpenAL;
+using System.Diagnostics;
 using ALDevice = Silk.NET.OpenAL.Device;
 using ALCtx = Silk.NET.OpenAL.Context;
 
 namespace RecompOne.Runtime.Host;
 
-internal static unsafe class Audio
+public static unsafe class Audio
 {
     private static ALContext? _alc;
     private static AL? _al;
@@ -16,6 +17,9 @@ internal static unsafe class Audio
     private const int FramesPerBuffer = 256;
 
     private static uint _source;
+    private static uint _previewSource;
+    private static uint _previewBuffer;
+    private static readonly object _previewGate = new();
     private static uint[] _buffers = new uint[NumBuffers];
     private static short[] _sampleBuf = new short[FramesPerBuffer * 2];
 
@@ -23,6 +27,11 @@ internal static unsafe class Audio
     private static Spu? _spu;
     private static volatile bool _running;
     private static float _masterVolume = 1.0f;
+    private static long _lastMixBits;
+    private static long _maxMixBits;
+
+    public static double LastMixMs => BitConverter.Int64BitsToDouble(Interlocked.Read(ref _lastMixBits));
+    public static double MaxMixMs => BitConverter.Int64BitsToDouble(Interlocked.Read(ref _maxMixBits));
 
     public static void Initialize()
     {
@@ -80,6 +89,53 @@ internal static unsafe class Audio
         _spu = null;
     }
 
+    public static void Preview(short[] pcm, int channels, int rate)
+    {
+        if (_al == null || pcm.Length == 0) return;
+
+        lock (_previewGate)
+        {
+            StopPreviewLocked();
+            if (_previewSource == 0) _previewSource = _al.GenSource();
+            _previewBuffer = _al.GenBuffer();
+            _al.BufferData(_previewBuffer, channels >= 2 ? BufferFormat.Stereo16 : BufferFormat.Mono16, pcm, rate);
+            _al.SetSourceProperty(_previewSource, SourceFloat.Gain, _masterVolume);
+            _al.SetSourceProperty(_previewSource, SourceInteger.Buffer, (int)_previewBuffer);
+            _al.SourcePlay(_previewSource);
+        }
+    }
+
+    public static void StopPreview()
+    {
+        if (_al == null) return;
+        lock (_previewGate)
+        {
+            StopPreviewLocked();
+        }
+    }
+
+    public static bool PreviewPlaying
+    {
+        get
+        {
+            if (_al == null || _previewSource == 0) return false;
+            lock (_previewGate)
+            {
+                _al.GetSourceProperty(_previewSource, GetSourceInteger.SourceState, out var state);
+                return state == (int)SourceState.Playing;
+            }
+        }
+    }
+
+    private static void StopPreviewLocked()
+    {
+        if (_previewSource == 0) return;
+        _al!.SourceStop(_previewSource);
+        _al.SetSourceProperty(_previewSource, SourceInteger.Buffer, 0);
+        if (_previewBuffer != 0) _al.DeleteBuffer(_previewBuffer);
+        _previewBuffer = 0;
+    }
+
     public static void SetMasterVolume(float volume)
     {
         _masterVolume = Math.Clamp(volume, 0f, 1f);
@@ -107,7 +163,18 @@ internal static unsafe class Audio
             uint buf = 0;
             _al.SourceUnqueueBuffers(_source, 1, &buf);
 
+            var mixStart = Stopwatch.GetTimestamp();
             spu.Mix(_sampleBuf, FramesPerBuffer);
+            var mixMs = Stopwatch.GetElapsedTime(mixStart).TotalMilliseconds;
+            var mixBits = BitConverter.DoubleToInt64Bits(mixMs);
+            Interlocked.Exchange(ref _lastMixBits, mixBits);
+            var maxBits = Interlocked.Read(ref _maxMixBits);
+            while (mixBits > maxBits)
+            {
+                var observed = Interlocked.CompareExchange(ref _maxMixBits, mixBits, maxBits);
+                if (observed == maxBits) break;
+                maxBits = observed;
+            }
 
             _al.BufferData(buf, BufferFormat.Stereo16, _sampleBuf, 44100);
             _al.SourceQueueBuffers(_source, 1, &buf);
@@ -126,6 +193,8 @@ internal static unsafe class Audio
         _mixerThread?.Join();
         if (_al != null)
         {
+            StopPreview();
+            if (_previewSource != 0) _al.DeleteSource(_previewSource);
             _al.SourceStop(_source);
             _al.DeleteSource(_source);
             _al.DeleteBuffers(_buffers);
